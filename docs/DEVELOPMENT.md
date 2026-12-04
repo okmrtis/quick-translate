@@ -15,6 +15,7 @@
 
 ## 翻訳の流れ
 
+0. 常駐は起動時に、メモリを最低 32 MB 確保し（追い出されない下限）、優先度を「通常より上」にします。メモリが足りない PC では、Windows が待機中の常駐をディスクへ追い出します。すると1回目の C でキーボードフックを読み戻している間に、2回目の C が渡されずに終わり、Ctrl+C+C が「1回目」だけになっていたためです。
 1. 同じ窓で Ctrl+C+C を押す（2回目の Ctrl+C が 650 ms 以内）と、Windows のクリップボード変更通知か、1回目の時点から変わったクリップボードの連番（`GetClipboardSequenceNumber`）でコピーを確かめ（最大 1.5 秒待つ）、その文字を翻訳します。1回だけのときは何もしません。`events.log` の `first-copy-ready-gap<ms>`・`copy-change-timeout-gap<ms>`・`double-copy-recognized-gap<ms>-<notice|seq>` には、前の Ctrl+C からの間隔（ミリ秒）と確かめた方法が付きます。
 2. 翻訳は、サインイン済みの Claude Code CLI を print モード（`-p --input-format stream-json --output-format stream-json --include-partial-messages`）で使います。ユーザー設定・フック・ツール・MCP は読み込ませません。
 3. 起動を待たずに済むよう、翻訳待ちの CLI を1つだけ先に起動しておき（約 150 MB）、1回の翻訳ごとに使い捨てます。続けて使っても会話がたまって遅くなることはありません。待機中の CLI は3時間ごとに入れ替えます。

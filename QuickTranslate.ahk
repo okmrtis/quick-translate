@@ -95,6 +95,7 @@ if (A_Args.Length >= 2 && A_Args[1] = "--self-test-accounts")
     SelfTestAccounts(A_Args[2])
 
 EnsureBrowserEmulation()
+KeepListenerInMemory()
 if FileExist(A_ScriptDir . "\QuickTranslate.ico")
     TraySetIcon(A_ScriptDir . "\QuickTranslate.ico")
 WriteStatus("listener-ready")
@@ -115,6 +116,30 @@ Esc::CloseTranslationWindow()
 ^w::CloseTranslationWindow()
 F11::PanelToggleMax()
 #HotIf
+
+; The keyboard hook must answer each key at once. On a PC short of memory, Windows
+; trims an idle process down to almost nothing; the hook then has to be read back from
+; disk at the first C, and Windows passes the second C of Ctrl+C+C on without waiting
+; for it. A hard minimum working set keeps this small process in memory. Every user
+; holds the privilege for it, but it is off until enabled.
+KeepListenerInMemory() {
+    if DllCall("advapi32\OpenProcessToken", "ptr", -1, "uint", 0x28, "ptr*", &token := 0) { ; ADJUST_PRIVILEGES | QUERY
+        luid := Buffer(8, 0)
+        if DllCall("advapi32\LookupPrivilegeValueW", "ptr", 0, "str", "SeIncreaseWorkingSetPrivilege", "ptr", luid) {
+            privileges := Buffer(16, 0) ; TOKEN_PRIVILEGES with one LUID_AND_ATTRIBUTES
+            NumPut("uint", 1, privileges, 0), NumPut("int64", NumGet(luid, 0, "int64"), privileges, 4)
+            NumPut("uint", 2, privileges, 12) ; SE_PRIVILEGE_ENABLED
+            DllCall("advapi32\AdjustTokenPrivileges", "ptr", token, "int", 0, "ptr", privileges, "uint", 0, "ptr", 0, "ptr", 0)
+        }
+        DllCall("CloseHandle", "ptr", token)
+    }
+    ; QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE: at least 32 MB stays in memory.
+    kept := DllCall("SetProcessWorkingSetSizeEx", "ptr", -1, "uptr", 32 << 20, "uptr", 128 << 20, "uint", 0x1 | 0x8)
+    WriteStatus(kept ? "memory-kept" : "memory-not-kept-" . A_LastError)
+    ; On a busy CPU the same hook can also wait too long for its turn. This process is idle
+    ; except for a moment at each key, so a slightly raised priority costs nothing else.
+    ProcessSetPriority("AboveNormal")
+}
 
 ClipboardChanged(dataType) {
     global lastTextCopyAt

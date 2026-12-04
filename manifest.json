@@ -1,11 +1,11 @@
 {
   "tool": "QuickTranslate",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "runtime": "AutoHotkey v2.0.28 portable",
   "runtime_url": "https://github.com/AutoHotkey/AutoHotkey/releases/tag/v2.0.28",
   "archive_sha256": "B63BE7548792B4AD0DFE424D91CC69376694ED2F758245B7A75A0C77D693B478",
   "runtime_sha256": "373181727d1ae858564d4daa678f9fa6cf330d1751f8b284a369c79afdb05e98",
-  "script_sha256": "c36ddf78389bf706aa5a617ce7009369fd926a2ca358b4ad5eb02d9c7a08ad05",
+  "script_sha256": "867eab02ffe41b223cdfe9f53c21c6fa1ede4cc82496a7d6385d1b5e37d632b5",
   "startup_script_sha256": "114a048544eab9b7d4f4a243cb7e975122fd2549e26920650ae41a50337ecbef",
   "panel_sha256": "cbb246f9afb17c7769892482ed9c5cb7d774493559f6d0f95a6615276dcdd0ec",
   "webview2_loader_sha256": "fb2c805c68d6e170ec405b27ced3c9e37980297b232c002b40bea42715410ecf",
