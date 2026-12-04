@@ -14,3 +14,4 @@
 *.mp4 binary
 *.png binary
 LICENSE text eol=lf
+Publish-QuickTranslate.ps1 export-ignore
