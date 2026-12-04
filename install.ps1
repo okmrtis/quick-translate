@@ -56,6 +56,15 @@ if (-not $claude) {
 }
 Step "Claude Code: $claude"
 
+# The files to install are checked before a running copy is stopped, so a damaged or
+# mismatched download never leaves the user without QuickTranslate.
+foreach ($check in @(@('QuickTranslate.ahk', $manifest.script_sha256), @('QuickTranslatePanel.html', $manifest.panel_sha256),
+                     @('WebView2Loader.dll', $manifest.webview2_loader_sha256))) {
+    if ((Get-Sha256 (Join-Path $here $check[0])) -ine $check[1]) {
+        throw "$($check[0]) does not match manifest.json. Download QuickTranslate again."
+    }
+}
+
 # 2. Stop a running copy --------------------------------------------------------
 $runtime = Join-Path $InstallRoot 'AutoHotkey64.exe'
 $task = Get-ScheduledTask -TaskName 'QuickTranslate' -ErrorAction SilentlyContinue

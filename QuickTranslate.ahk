@@ -16,6 +16,7 @@ SetTitleMatchMode(3)
 
 global isSending := false
 global cliStandby := 0, cliRequests := [], cliJob := 0, requestSeq := 0
+global cliAccountList := 0, lastAnswerAccount := ""
 global translationHwnd := 0, selfTestHidden := false
 global statusQueue := []
 global panel := Map("state", "none", "gui", 0, "env", 0, "ctrl", 0, "core", 0, "visible", false
@@ -90,6 +91,8 @@ if (A_Args.Length >= 2 && A_Args[1] = "--self-test-place")
     SelfTestPlace(A_Args[2])
 if (A_Args.Length >= 2 && A_Args[1] = "--self-test-keys")
     SelfTestKeys(A_Args[2])
+if (A_Args.Length >= 2 && A_Args[1] = "--self-test-accounts")
+    SelfTestAccounts(A_Args[2])
 
 EnsureBrowserEmulation()
 if FileExist(A_ScriptDir . "\QuickTranslate.ico")
@@ -292,10 +295,43 @@ SelfTestTranslate(inputPath, outputPath, revise := false) {
     }
     page := PanelProbe()
     Sleep(500) ; the page's new height reaches PanelAutoSize
-    FileAppend('{"client":"' . PanelClientText(panel["gui"].Hwnd) . '","page":' . page . '}', outputPath, "UTF-8")
+    FileAppend('{"client":"' . PanelClientText(panel["gui"].Hwnd) . '","account":"' . JsonEscape(lastAnswerAccount)
+        . '","page":' . page . '}', outputPath, "UTF-8")
     WriteStatus("self-test-translate-done")
     FlushStatus()
     ExitApp(cliRequests.Length ? 1 : 0)
+}
+
+; --self-test-accounts <output file>: reads [Accounts] from the settings.ini beside this
+; copy and checks the choice between them without starting Claude: whether each account's
+; sign-in can be prepared (a token is decrypted but not written out), that a limit moves
+; the next request to the next account, that the reset time is read from Claude's answer,
+; and that with every account limited the one whose limit ends first is still tried and
+; the message names when Claude can be used again.
+SelfTestAccounts(outputPath) {
+    global selfTestOutput
+    selfTestOutput := outputPath
+    accounts := CliAccounts()
+    out := '{"accounts":['
+    for account in accounts
+        out .= ((A_Index > 1) ? "," : "") . '{"name":"' . JsonEscape(account["name"]) . '","kind":"' . account["kind"]
+            . '","ready":' . (IsObject(CliAccountEnvironment(account)) ? "true" : "false") . '}'
+    first := CliAccount()["name"]
+    fromText := LimitResetFromText("You've hit your weekly limit · resets 6pm (Asia/Tokyo)")
+    MarkAccountLimited(accounts[1], DateAdd(A_Now, 2, "Hours"))
+    afterLimit := CliAccount()["name"]
+    tried := []
+    for account in accounts {
+        if (A_Index > 1)
+            MarkAccountLimited(account, DateAdd(A_Now, A_Index + 2, "Hours"))
+        tried.Push(account["name"])
+    }
+    out .= '],"first":"' . JsonEscape(first) . '","afterLimit":"' . JsonEscape(afterLimit)
+        . '","allLimited":"' . JsonEscape(CliAccount()["name"]) . '","afterAllTried":"' . (CliAccount(tried) ? "an account" : "none")
+        . '","resetFromText":"' . FormatTime(fromText, "H:mm") . '","resetFromEpoch":"' . EpochToLocal(1796374800)
+        . '","message":"' . JsonEscape(LimitMessage()) . '"}'
+    FileAppend(out, outputPath, "UTF-8")
+    ExitApp(0)
 }
 
 ; --self-test-panel <output file> <answer file> [source file]: streams one stored
@@ -528,11 +564,163 @@ InitCli() {
         try FileDelete(A_LoopFileFullPath)
 }
 
-StartCliProcess() {
+; ---- Claude accounts ---------------------------------------------------------------
+; settings.ini [Accounts] lists the Claude Code sign-ins to use, in order of preference:
+;   1=default                                the usual sign-in of this Windows user
+;   2=config:%LOCALAPPDATA%\Claude2\config   a CLAUDE_CONFIG_DIR folder signed in to another account
+;   3=token:%LOCALAPPDATA%\Claude3.dpapi     a `claude setup-token` token saved with ConvertFrom-SecureString
+; A translation goes to the first account that is not at its usage limit. When Claude
+; answers that an account has hit its limit, that account is left out until the reset
+; time Claude gives (kept in limits.ini across restarts), and the same text goes to the
+; next account at once. Without [Accounts] only the usual sign-in is used.
+
+CliAccounts() {
+    global cliAccountList
+    if cliAccountList
+        return cliAccountList
+    cliAccountList := []
+    section := ""
+    try section := IniRead(A_ScriptDir . "\settings.ini", "Accounts")
+    for line in StrSplit(section, "`n", "`r") {
+        if !RegExMatch(line, "^\s*([^;=][^=]*?)\s*=\s*(.+?)\s*$", &m)
+            continue
+        if (m[2] = "default")
+            kind := "default", value := ""
+        else if RegExMatch(m[2], "i)^(config|token):\s*(.+)$", &v)
+            kind := StrLower(v[1]), value := ExpandEnvironment(v[2])
+        else
+            continue
+        cliAccountList.Push(Map("name", m[1], "kind", kind, "value", value, "limitedUntil", ""))
+    }
+    if !cliAccountList.Length
+        cliAccountList.Push(Map("name", "default", "kind", "default", "value", "", "limitedUntil", ""))
+    for account in cliAccountList {
+        savedUntil := IniRead(A_ScriptDir . "\limits.ini", "Limits", account["name"], "")
+        if (IsInteger(savedUntil) && savedUntil > A_Now)
+            account["limitedUntil"] := savedUntil
+    }
+    return cliAccountList
+}
+
+ExpandEnvironment(text) {
+    size := DllCall("ExpandEnvironmentStringsW", "str", text, "ptr", 0, "uint", 0, "uint")
+    buf := Buffer(size * 2, 0)
+    DllCall("ExpandEnvironmentStringsW", "str", text, "ptr", buf, "uint", size, "uint")
+    return StrGet(buf, "UTF-16")
+}
+
+; The account for the next request: the first one that is not at its usage limit and,
+; for a text being moved on, not yet tried with it. When every account is limited, the
+; one whose limit ends first is tried anyway (a limit can end early); a text that every
+; account has refused gets 0.
+CliAccount(tried := "") {
+    earliest := 0
+    for account in CliAccounts() {
+        if (IsObject(tried) && HasValueIn(tried, account["name"]))
+            continue
+        if (account["limitedUntil"] = "" || account["limitedUntil"] <= A_Now)
+            return account
+        if (!earliest || account["limitedUntil"] < earliest["limitedUntil"])
+            earliest := account
+    }
+    return IsObject(tried) ? 0 : earliest
+}
+
+MarkAccountLimited(account, endsAt) {
+    account["limitedUntil"] := endsAt
+    try IniWrite(endsAt, A_ScriptDir . "\limits.ini", "Limits", account["name"])
+    WriteStatus("cli-limit-" . account["name"] . "-until-" . endsAt)
+}
+
+; The environment a CLI process of this account starts with ("" removes a variable),
+; or 0 when its sign-in cannot be used. The usual sign-in changes nothing.
+CliAccountEnvironment(account) {
+    env := Map()
+    if (account["kind"] = "default")
+        return env
+    env["ANTHROPIC_API_KEY"] := "", env["ANTHROPIC_AUTH_TOKEN"] := ""
+    if (account["kind"] = "config") {
+        if !FileExist(account["value"] . "\.credentials.json")
+            return 0
+        env["CLAUDE_CONFIG_DIR"] := account["value"], env["CLAUDE_CODE_OAUTH_TOKEN"] := ""
+        return env
+    }
+    token := ReadProtectedText(account["value"])
+    if !RegExMatch(token, "^sk-ant-[\w-]+$")
+        return 0
+    env["CLAUDE_CODE_OAUTH_TOKEN"] := token
+    return env
+}
+
+; Text saved by PowerShell's ConvertFrom-SecureString: a DPAPI blob in hexadecimal that
+; only this Windows user can decrypt.
+ReadProtectedText(path) {
+    hex := ""
+    try hex := Trim(FileRead(path, "UTF-8"))
+    if !RegExMatch(hex, "^(?:[0-9a-fA-F]{2})+$")
+        return ""
+    size := StrLen(hex) // 2
+    data := Buffer(size)
+    Loop size
+        NumPut("uchar", Integer("0x" . SubStr(hex, 2 * A_Index - 1, 2)), data, A_Index - 1)
+    blobIn := Buffer(A_PtrSize * 2, 0), blobOut := Buffer(A_PtrSize * 2, 0) ; DATA_BLOB
+    NumPut("uint", size, blobIn, 0), NumPut("ptr", data.Ptr, blobIn, A_PtrSize)
+    if !DllCall("crypt32\CryptUnprotectData", "ptr", blobIn, "ptr", 0, "ptr", 0, "ptr", 0, "ptr", 0
+        , "uint", 1, "ptr", blobOut) ; CRYPTPROTECT_UI_FORBIDDEN
+        return ""
+    plain := NumGet(blobOut, A_PtrSize, "ptr")
+    text := StrGet(plain, NumGet(blobOut, 0, "uint") // 2, "UTF-16")
+    DllCall("LocalFree", "ptr", plain)
+    return text
+}
+
+EpochToLocal(seconds) {
+    ; The two clocks are read one after the other, so the offset is rounded to whole minutes.
+    offset := Round(DateDiff(A_Now, A_NowUTC, "Seconds") / 60)
+    return DateAdd(DateAdd(19700101000000, seconds, "Seconds"), offset, "Minutes")
+}
+
+; "You've hit your weekly limit · resets 6pm (Asia/Tokyo)": the next 6 pm. Without a time
+; that can be read, the account is tried again after an hour.
+LimitResetFromText(text) {
+    if !RegExMatch(text, "i)resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", &m)
+        return DateAdd(A_Now, 60, "Minutes")
+    hour := Mod(Integer(m[1]), 12) + ((StrLower(m[3]) = "pm") ? 12 : 0)
+    at := SubStr(A_Now, 1, 8) . Format("{:02}{:02}00", hour, (m[2] = "") ? 0 : Integer(m[2]))
+    return (at > A_Now) ? at : DateAdd(at, 1, "Days")
+}
+
+; The message when every account is at its usage limit.
+LimitMessage() {
+    earliest := ""
+    for account in CliAccounts()
+        if (account["limitedUntil"] != "" && (earliest = "" || account["limitedUntil"] < earliest))
+            earliest := account["limitedUntil"]
+    count := CliAccounts().Length
+    message := "Claude の使用量の上限に達しています" . ((count > 1) ? "（" . count . "つのアカウントすべて）" : "") . "。"
+    if (earliest != "")
+        message .= ((SubStr(earliest, 1, 8) = SubStr(A_Now, 1, 8)) ? FormatTime(earliest, "H:mm")
+            : FormatTime(earliest, "M月d日 H:mm")) . " から使えます。"
+    return message
+}
+
+; Starts a CLI process signed in to the account (by default the one CliAccount chooses).
+StartCliProcess(account := 0) {
     global cliJob
     exe := CliExecutable()
     if !FileExist(exe)
         return 0
+    if !account
+        account := CliAccount()
+    env := CliAccountEnvironment(account)
+    if !IsObject(env) {
+        ; A sign-in that cannot be used (its folder or token is gone): leave the account
+        ; out for an hour and use the next one.
+        WriteStatus("cli-account-unavailable-" . account["name"])
+        account["limitedUntil"] := DateAdd(A_Now, 60, "Minutes")
+        next := CliAccount()
+        return (next && !(next["limitedUntil"] > A_Now)) ? StartCliProcess(next) : 0
+    }
     sa := Buffer(A_PtrSize * 3, 0) ; SECURITY_ATTRIBUTES with bInheritHandle
     NumPut("uint", sa.Size, sa, 0)
     NumPut("int", 1, sa, A_PtrSize * 2)
@@ -553,9 +741,26 @@ StartCliProcess() {
     cmd := CliCommandLine(exe)
     cmdBuf := Buffer(StrPut(cmd, "UTF-16") * 2)
     StrPut(cmd, cmdBuf, "UTF-16")
+    ; The account's sign-in goes only to this process: it is in the environment while
+    ; the process is created, then the previous values come back.
+    saved := Map()
+    for name, value in env {
+        saved[name] := EnvGet(name)
+        if (value = "")
+            EnvSet(name)
+        else
+            EnvSet(name, value)
+    }
     ; CREATE_NO_WINDOW | CREATE_SUSPENDED: no console, and join the job before it runs.
     ok := (outHandle != -1 && nulHandle != -1) && DllCall("CreateProcessW", "ptr", 0, "ptr", cmdBuf, "ptr", 0, "ptr", 0
         , "int", 1, "uint", 0x08000004, "ptr", 0, "str", A_ScriptDir, "ptr", si, "ptr", pi)
+    for name, value in saved {
+        if (value = "")
+            EnvSet(name)
+        else
+            EnvSet(name, value)
+    }
+    env := 0
     DllCall("CloseHandle", "ptr", readEnd)
     if (outHandle != -1)
         DllCall("CloseHandle", "ptr", outHandle)
@@ -572,7 +777,7 @@ StartCliProcess() {
         DllCall("AssignProcessToJobObject", "ptr", cliJob, "ptr", hProcess)
     DllCall("ResumeThread", "ptr", hThread)
     DllCall("CloseHandle", "ptr", hThread)
-    return Map("process", hProcess, "stdin", writeEnd, "out", outPath, "started", A_TickCount)
+    return Map("process", hProcess, "stdin", writeEnd, "out", outPath, "started", A_TickCount, "account", account)
 }
 
 ProcessAlive(proc) {
@@ -594,14 +799,18 @@ ReleaseCli(proc, kill) {
 
 EnsureStandby() {
     global cliStandby
-    ; A waiting process is replaced after 3 hours so sign-in and CLI updates stay fresh.
-    if (cliStandby && ProcessAlive(cliStandby) && A_TickCount - cliStandby["started"] < 10800000)
+    ; A waiting process is replaced after 3 hours so sign-in and CLI updates stay fresh,
+    ; and when another account should take the next text (a limit began or ended).
+    if (cliStandby && ProcessAlive(cliStandby) && A_TickCount - cliStandby["started"] < 10800000
+        && cliStandby["account"] = CliAccount())
         return
     InitCli()
     if cliStandby
         ReleaseCli(cliStandby, true)
     cliStandby := StartCliProcess()
-    WriteStatus(cliStandby ? "cli-standby-ready" : "cli-standby-failed")
+    ; The account name says which sign-in is waiting (only one account: just "ready").
+    WriteStatus(!cliStandby ? "cli-standby-failed" : (CliAccounts().Length > 1)
+        ? "cli-standby-ready-" . cliStandby["account"]["name"] : "cli-standby-ready")
 }
 
 SendToCli(proc, prompt) {
@@ -647,8 +856,16 @@ ParseCliResult(path) {
     lineEnd := InStr(text, "`n", , pos)
     line := SubStr(text, lineStart, (lineEnd ? lineEnd : StrLen(text) + 1) - lineStart)
     value := JsonStringField(line, "result")
-    if InStr(line, '"is_error":true')
-        return Map("ok", false, "error", "cli-error")
+    if InStr(line, '"is_error":true') {
+        ; The plan's usage limit: Claude sends a refused rate_limit_event with the reset
+        ; time (Unix seconds) before its message, for example "You've hit your weekly
+        ; limit · resets 6pm (Asia/Tokyo)".
+        refused := RegExMatch(text, '"type":"rate_limit_event"[^\n]*?"status":"rejected"[^\n]*?"resetsAt":(\d+)', &r)
+        if (refused || RegExMatch(value, "i)hit your (?:\w+ )?limit|usage limit"))
+            return Map("ok", false, "error", "limit", "message", value
+                , "until", refused ? EpochToLocal(Integer(r[1])) : LimitResetFromText(value))
+        return Map("ok", false, "error", "cli-error", "message", value)
+    }
     if (value = "")
         return Map("ok", false, "error", "empty-result")
     return Map("ok", true, "text", value)
@@ -694,14 +911,16 @@ StartCliRequest(prompt) {
     global cliStandby, cliRequests, requestSeq
     InitCli()
     proc := 0
-    if (cliStandby && ProcessAlive(cliStandby)) {
+    ; The warmed process is used when it is signed in to the account that should take the text.
+    account := CliAccount()
+    if (cliStandby && ProcessAlive(cliStandby) && cliStandby["account"] = account) {
         proc := cliStandby
     } else if cliStandby {
         ReleaseCli(cliStandby, true)
     }
     cliStandby := 0
     if !proc
-        proc := StartCliProcess()
+        proc := StartCliProcess(account)
     if !proc {
         WriteStatus("cli-not-started")
         return ""
@@ -715,6 +934,7 @@ StartCliRequest(prompt) {
     WriteStatus("cli-sent")
     proc["deadline"] := A_TickCount + 120000
     proc["prompt"] := prompt, proc["sentAt"] := A_TickCount, proc["gotText"] := false, proc["retried"] := false
+    proc["tried"] := [proc["account"]["name"]]
     proc["id"] := ++requestSeq
     proc["offset"] := 0
     proc["panel"] := false
@@ -761,7 +981,7 @@ TranslateWithCli(selected) {
 }
 
 PollCli() {
-    global cliRequests, panel
+    global cliRequests, panel, lastAnswerAccount
     waiting := []
     for proc in cliRequests {
         if (proc.Has("opening") && proc["opening"]) {
@@ -800,8 +1020,19 @@ PollCli() {
         }
         result := ParseCliResult(proc["out"])
         ReleaseCli(proc, false)
-        if result["ok"] {
+        if (!result["ok"] && result["error"] = "limit") {
+            ; This account is at its usage limit: the same text goes to the next account.
+            MarkAccountLimited(proc["account"], result["until"])
+            next := RouteCli(proc)
+            if next {
+                waiting.Push(next)
+                continue
+            }
+            WriteStatus("cli-failed-limit")
+            ReportFailure(proc, LimitMessage())
+        } else if result["ok"] {
             WriteStatus("cli-translated")
+            lastAnswerAccount := proc["account"]["name"]
             ; Without a working panel (or after it failed) the older window shows the answer.
             if !(proc["panel"] && panel["state"] = "ready") {
                 ToolTip()
@@ -809,7 +1040,9 @@ PollCli() {
             }
         } else {
             WriteStatus("cli-failed-" . result["error"])
-            ReportFailure(proc, "翻訳できませんでした（" . result["error"] . "）。")
+            ; Claude's own words say why (for example a sign-in that has expired).
+            ReportFailure(proc, "翻訳できませんでした（" . result["error"] . "）。"
+                . ((result.Has("message") && result["message"] != "") ? " " . result["message"] : ""))
         }
     }
     cliRequests := waiting
@@ -827,29 +1060,66 @@ CliStallMs() {
 ; Ends a stalled CLI request and sends the same prompt through the warmed standby
 ; (or a new process). Returns the new request, or 0 if it could not be sent.
 RetryCli(proc) {
-    global cliStandby
     ReleaseCli(proc, true)
     WriteStatus("cli-stalled-retry")
+    next := SendAgain(proc, CliAccount())
+    if !next {
+        WriteStatus("cli-retry-failed")
+        return 0
+    }
+    next["retried"] := true
+    next["deadline"] := A_TickCount + 90000
+    WriteStatus("cli-sent-retry")
+    return next
+}
+
+; Sends the text of a request whose account is at its usage limit to the next account
+; not yet tried with it. Returns the new request, or 0 when no account is left.
+RouteCli(proc) {
+    account := CliAccount(proc["tried"])
+    if !account
+        return 0
+    next := SendAgain(proc, account)
+    if !next {
+        WriteStatus("cli-route-failed")
+        return 0
+    }
+    next["retried"] := proc["retried"]
+    next["deadline"] := A_TickCount + 120000
+    WriteStatus("cli-sent-account-" . next["account"]["name"])
+    return next
+}
+
+; The same prompt through the warmed standby when it has this account, or a new process;
+; the new request keeps the old one's panel and id. Returns 0 if it could not be sent.
+SendAgain(proc, account) {
+    global cliStandby
     next := 0
-    if (cliStandby && ProcessAlive(cliStandby)) {
+    if (cliStandby && ProcessAlive(cliStandby) && cliStandby["account"] = account) {
         next := cliStandby
         cliStandby := 0
     }
     if !next
-        next := StartCliProcess()
+        next := StartCliProcess(account)
     if !(next && SendToCli(next, proc["prompt"])) {
         if next
             ReleaseCli(next, true)
-        WriteStatus("cli-retry-failed")
         return 0
     }
-    for key in ["id", "panel", "prompt"]
+    for key in ["id", "panel", "prompt", "tried"]
         next[key] := proc[key]
-    next["offset"] := 0, next["sentAt"] := A_TickCount, next["gotText"] := false, next["retried"] := true
-    next["deadline"] := A_TickCount + 90000
-    WriteStatus("cli-sent-retry")
+    if !HasValueIn(next["tried"], next["account"]["name"])
+        next["tried"].Push(next["account"]["name"])
+    next["offset"] := 0, next["sentAt"] := A_TickCount, next["gotText"] := false
     SetTimer(() => EnsureStandby(), -500)
     return next
+}
+
+HasValueIn(list, value) {
+    for item in list
+        if (item = value)
+            return true
+    return false
 }
 
 ; A revision request from the panel ("revise:" and a JSON object with the selected
@@ -1124,8 +1394,13 @@ StartPanel() {
 
 PanelStartTimeout() {
     global panel
-    if (panel["state"] = "starting")
-        PanelFailed("start-timeout")
+    if (panel["state"] != "starting")
+        return
+    PanelFailed("start-timeout")
+    ; Just after a restart the previous panel's browser processes can still hold the
+    ; data folder. Try again shortly, so the next translation does not have to fall
+    ; back to the older window and restart the panel itself.
+    SetTimer(() => StartPanel(), -30000)
 }
 
 ; A minimal COM object for one WebView2 completion or event handler. WebView2 calls
@@ -1339,8 +1614,11 @@ PanelForward(proc, lines) {
     if !(panel["state"] = "ready" && panel["visible"] && panel["request"] = proc["id"])
         return
     for line in lines {
-        ; Only the answer's text pieces and the final result go to the page.
-        if InStr(line, '"type":"text_delta"') || (InStr(line, '"type":"result"') && !InStr(line, '"type":"stream_event"'))
+        ; Only the answer's text pieces and a successful final result go to the page. A
+        ; failure is for PollCli to handle: a usage limit moves the text to another account
+        ; while the page keeps waiting, and other failures arrive as an error message.
+        if InStr(line, '"type":"text_delta"') || (InStr(line, '"type":"result"') && !InStr(line, '"type":"stream_event"')
+            && !InStr(line, '"is_error":true'))
             PanelPost(line)
     }
 }

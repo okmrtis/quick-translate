@@ -71,6 +71,23 @@ Model=claude-sonnet-5-5
 StallMs=30000
 ```
 
+### 複数の Claude アカウントで使う
+
+Claude のアカウントを複数持っている場合（たとえば個人用と仕事用）、1つが使用量の上限に達したときに、次のアカウントで自動で訳し直すようにできます。`settings.ini` に使う順で並べます。
+
+```ini
+[Accounts]
+1=default
+2=config:%LOCALAPPDATA%\ClaudeAccount2\config
+3=token:%LOCALAPPDATA%\ClaudeAccount3\token.dpapi
+```
+
+- `default`：ふだんの Claude Code のサインイン
+- `config:<フォルダー>`：別のアカウントでサインインした Claude Code の設定フォルダー。PowerShell で `$env:CLAUDE_CONFIG_DIR = "<フォルダー>"; claude auth login` を実行して作ります。
+- `token:<ファイル>`：`claude setup-token` で発行したトークンを、`Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content <ファイル>` で暗号化して保存したファイル（保存した Windows ユーザーだけが読めます）
+
+上限に達したアカウントは、Claude が示す回復時刻まで使いません（再起動しても覚えています）。回復すると、また上の順で使います。すべてのアカウントが上限のときは、いつから使えるかを窓に表示します。各アカウントの利用規約の範囲で使ってください。
+
 ## プライバシー
 
 - 選んだ文章は、あなたの Claude Code を通して Anthropic に送られ、翻訳されます。ほかの送り先はありません。
@@ -116,6 +133,8 @@ QuickTranslate は個人のプロジェクトで、Anthropic・Microsoft・AutoH
 ```powershell
 irm https://raw.githubusercontent.com/okmrtis/quick-translate/main/setup.ps1 | iex
 ```
+
+**Several Claude accounts:** list them in `settings.ini` under `[Accounts]` (`default`, `config:<CLAUDE_CONFIG_DIR folder>` or `token:<setup-token saved with ConvertFrom-SecureString>`). When one reaches its usage limit, the text is translated again on the next one, and the limited account is skipped until the reset time Claude gives.
 
 **Uninstall:** run `uninstall.ps1` in `%LOCALAPPDATA%\Programs\QuickTranslate`.
 
