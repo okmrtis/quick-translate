@@ -17,6 +17,8 @@ SetTitleMatchMode(3)
 global isSending := false
 global cliStandby := 0, cliRequests := [], cliJob := 0, requestSeq := 0
 global cliAccountList := 0, lastAnswerAccount := ""
+; The first Ctrl+C of a possible Ctrl+C+C, and the raw keyboard record (see OnCopy).
+global copyFirstAt := 0, copyFirstWindow := 0, copyFirstSeq := 0, copyFirstRaw := 0, rawKeys := []
 global translationHwnd := 0, selfTestHidden := false
 global statusQueue := []
 global panel := Map("state", "none", "gui", 0, "env", 0, "ctrl", 0, "core", 0, "visible", false
@@ -61,7 +63,7 @@ OnExit(ReleaseWindows, -1)
 ReleaseWindows(reason, code) {
     global panel
     for msg, handler in Map(0x201, DragTranslationHeader, 0x02E0, PanelDpiChanged, 0x0003, PanelMoved
-        , 0x0231, PanelSizeMoveStarted, 0x0232, PanelSizeMoveEnded, 0x0083, PanelNcCalcSize)
+        , 0x0231, PanelSizeMoveStarted, 0x0232, PanelSizeMoveEnded, 0x0083, PanelNcCalcSize, 0x00FF, RawKeyboardInput)
         OnMessage(msg, handler, 0)
     if panel["ctrl"]
         try ComCall(24, panel["ctrl"]) ; Close the WebView2 controller
@@ -93,9 +95,12 @@ if (A_Args.Length >= 2 && A_Args[1] = "--self-test-keys")
     SelfTestKeys(A_Args[2])
 if (A_Args.Length >= 2 && A_Args[1] = "--self-test-accounts")
     SelfTestAccounts(A_Args[2])
+if (A_Args.Length >= 2 && A_Args[1] = "--self-test-rawkeys")
+    SelfTestRawKeys(A_Args[2])
 
 EnsureBrowserEmulation()
 KeepListenerInMemory()
+RegisterRawKeyboard()
 if FileExist(A_ScriptDir . "\QuickTranslate.ico")
     TraySetIcon(A_ScriptDir . "\QuickTranslate.ico")
 WriteStatus("listener-ready")
@@ -147,6 +152,117 @@ ClipboardChanged(dataType) {
         lastTextCopyAt := A_TickCount
 }
 
+; ---- The second C, from raw input -----------------------------------------------------
+; The keyboard hook can miss the second C of Ctrl+C+C: Windows does not wait for a hook
+; that answers late (a PC short of memory or CPU), and that key never reaches the hook.
+; Raw keyboard input is queued for this listener instead, so it still shows the second C
+; after a delay. It records each C press (not key repeats) and each Ctrl release with the
+; time Windows queued it; CheckRawSecondCopy looks there when the hook saw one press only.
+
+RegisterRawKeyboard() {
+    device := Buffer(8 + A_PtrSize, 0) ; RAWINPUTDEVICE
+    NumPut("ushort", 1, device, 0), NumPut("ushort", 6, device, 2) ; generic desktop: keyboard
+    NumPut("uint", 0x100, device, 4) ; RIDEV_INPUTSINK: also while another window is in front
+    NumPut("ptr", A_ScriptHwnd, device, 8)
+    ok := DllCall("RegisterRawInputDevices", "ptr", device, "uint", 1, "uint", device.Size)
+    if ok
+        OnMessage(0x00FF, RawKeyboardInput) ; WM_INPUT
+    WriteStatus(ok ? "raw-keys-ready" : "raw-keys-failed-" . A_LastError)
+}
+
+RawKeyboardInput(wParam, lParam, msg, hwnd) {
+    static cDown := false
+    global rawKeys
+    if !IsSet(rawKeys) ; the script is ending
+        return
+    headerSize := 8 + 2 * A_PtrSize ; RAWINPUTHEADER
+    size := 0
+    DllCall("GetRawInputData", "ptr", lParam, "uint", 0x10000003, "ptr", 0, "uint*", &size, "uint", headerSize) ; RID_INPUT
+    if (size < headerSize + 16)
+        return
+    data := Buffer(size, 0)
+    if (DllCall("GetRawInputData", "ptr", lParam, "uint", 0x10000003, "ptr", data, "uint*", &size, "uint", headerSize) != size
+        || NumGet(data, 0, "uint") != 1) ; RIM_TYPEKEYBOARD
+        return
+    up := NumGet(data, headerSize + 2, "ushort") & 1 ; RI_KEY_BREAK
+    vk := NumGet(data, headerSize + 6, "ushort")
+    at := DllCall("GetMessageTime", "int") & 0xFFFFFFFF ; when Windows queued this key
+    if (vk = 0x43) { ; C
+        if (!up && !cDown)
+            RecordRawKey("c", at)
+        cDown := !up
+    } else if (vk = 0x11 && up) { ; Ctrl released
+        RecordRawKey("ctrl-up", at)
+    }
+}
+
+RecordRawKey(kind, at) {
+    global rawKeys
+    rawKeys.Push(Map("kind", kind, "at", at, "used", false))
+    while (rawKeys.Length > 40)
+        rawKeys.RemoveAt(1)
+}
+
+; Milliseconds from b to a on the 32-bit tick clock that raw input uses.
+TickDiff(a, b) {
+    d := (a - b) & 0xFFFFFFFF
+    return (d >= 0x80000000) ? d - 0x100000000 : d
+}
+
+; The raw C press behind a press the hook reported at pressedAt (A_TickCount): the earliest
+; one not yet matched that Windows queued up to 1.5 s before. It and every older C are
+; marked as matched, so later presses line up with later keys.
+ClaimRawPress(pressedAt) {
+    global rawKeys
+    now := pressedAt & 0xFFFFFFFF
+    found := 0
+    for key in rawKeys {
+        if (key["kind"] != "c" || key["used"])
+            continue
+        ago := TickDiff(now, key["at"])
+        if (ago > 1500) {
+            key["used"] := true
+        } else if (ago >= -50 && !found) {
+            found := key
+            key["used"] := true
+        }
+    }
+    return found
+}
+
+; The next C after the first one, within 650 ms and with Ctrl held in between, or 0.
+FindRawSecondPress(first) {
+    global rawKeys
+    after := false
+    for key in rawKeys {
+        if !after {
+            after := (key = first)
+            continue
+        }
+        if (key["kind"] = "ctrl-up")
+            return 0
+        if (key["kind"] = "c")
+            return (!key["used"] && TickDiff(key["at"], first["at"]) <= 650) ? key : 0
+    }
+    return 0
+}
+
+; Runs 0.8 s after a first press the hook saw alone. If raw input shows the second C of
+; the same Ctrl+C+C, the hook missed it: the copy is translated as if it had seen it.
+CheckRawSecondCopy(pressedAt) {
+    global copyFirstAt, copyFirstRaw, isSending
+    if (copyFirstAt != pressedAt || isSending)
+        return
+    first := copyFirstRaw
+    second := first ? FindRawSecondPress(first) : 0
+    if !second {
+        WriteStatus("single-copy-raw-" . (first ? "seen" : "unseen"))
+        return
+    }
+    second["used"] := true
+    TranslateCopy(TickDiff(second["at"], first["at"]), "-raw")
+}
+
 ; Two Ctrl+C presses in the same window within 650 ms translate the copied text.
 ; The copy itself is confirmed by Windows' clipboard-change notification at any time
 ; after the first press. Reading the clipboard sequence at each key press raced the
@@ -156,28 +272,37 @@ ClipboardChanged(dataType) {
 ; notification is late or does not reach this listener (it runs elevated on some PCs).
 ; Each status line carries the press gap in ms, so a missed Ctrl+C+C can be explained.
 OnCopy() {
-    static firstAt := 0, firstWindow := 0, firstSeq := 0
-    global isSending
+    global isSending, copyFirstAt, copyFirstWindow, copyFirstSeq, copyFirstRaw
     if isSending
         return
     sourceWindow := WinGetID("A")
     pressedAt := A_TickCount
-    gap := firstAt ? pressedAt - firstAt : -1
+    gap := copyFirstAt ? pressedAt - copyFirstAt : -1
+    raw := ClaimRawPress(pressedAt)
     WriteStatus("copy-key-received")
-    if (sourceWindow != firstWindow || pressedAt - firstAt > 650) {
-        WriteStatus("first-copy-ready-gap" . gap . ((firstAt && sourceWindow != firstWindow) ? "-otherwindow" : ""))
-        firstAt := pressedAt
-        firstWindow := sourceWindow
-        firstSeq := DllCall("GetClipboardSequenceNumber", "UInt")
+    if (sourceWindow != copyFirstWindow || pressedAt - copyFirstAt > 650) {
+        WriteStatus("first-copy-ready-gap" . gap . ((copyFirstAt && sourceWindow != copyFirstWindow) ? "-otherwindow" : ""))
+        copyFirstAt := pressedAt
+        copyFirstWindow := sourceWindow
+        copyFirstSeq := DllCall("GetClipboardSequenceNumber", "UInt")
+        copyFirstRaw := raw
+        SetTimer(() => CheckRawSecondCopy(pressedAt), -800)
         return
     }
-    copiedSince := firstAt
-    seqAtFirst := firstSeq
-    firstAt := 0
-    firstWindow := 0
+    TranslateCopy(gap, "")
+}
+
+; The second press of Ctrl+C+C (from the hook, or found in raw input): waits for its copy
+; and translates the copied text from the window of the first press.
+TranslateCopy(gap, route) {
+    global copyFirstAt, copyFirstWindow, copyFirstSeq, copyFirstRaw
+    sourceWindow := copyFirstWindow
+    copiedSince := copyFirstAt
+    seqAtFirst := copyFirstSeq
+    copyFirstAt := 0, copyFirstWindow := 0, copyFirstRaw := 0
     how := WaitForTextCopySince(copiedSince, seqAtFirst, 1500)
     if (how = "") {
-        WriteStatus("copy-change-timeout-gap" . gap)
+        WriteStatus("copy-change-timeout-gap" . gap . route)
         return
     }
     Sleep(60) ; let the second copy finish writing
@@ -186,7 +311,7 @@ OnCopy() {
         WriteStatus("copy-empty")
         return
     }
-    WriteStatus("double-copy-recognized-gap" . gap . "-" . how)
+    WriteStatus("double-copy-recognized-gap" . gap . "-" . how . route)
     SetTimer(() => Translate(selected, sourceWindow), -10)
 }
 
@@ -357,6 +482,34 @@ SelfTestAccounts(outputPath) {
         . '","message":"' . JsonEscape(LimitMessage()) . '"}'
     FileAppend(out, outputPath, "UTF-8")
     ExitApp(0)
+}
+
+; --self-test-rawkeys <output file>: replays raw keyboard records against hook presses,
+; without any key: whether the second C of a Ctrl+C+C is found when the hook missed it,
+; and that a Ctrl release in between, a slow second C or an earlier pair does not count.
+SelfTestRawKeys(outputPath) {
+    global rawKeys, selfTestOutput
+    selfTestOutput := outputPath
+    t := A_TickCount
+    cases := [["missed-second", [["c", 0], ["c", 150]], [300], "double"]
+        , ["ctrl-released", [["c", 0], ["ctrl-up", 100], ["c", 200]], [220], "single"]
+        , ["too-slow", [["c", 0], ["c", 800]], [10], "single"]
+        , ["earlier-pair-then-one", [["c", 0], ["c", 150], ["c", 3000]], [10, 160, 3010], "single"]
+        , ["missed-first", [["c", 0], ["c", 150]], [160], "double"]]
+    out := "{", passed := true
+    for scenario in cases {
+        rawKeys := []
+        for key in scenario[2]
+            RecordRawKey(key[1], (t + key[2]) & 0xFFFFFFFF)
+        first := 0
+        for at in scenario[3]
+            first := ClaimRawPress(t + at)
+        result := (first && FindRawSecondPress(first)) ? "double" : "single"
+        passed := passed && (result = scenario[4])
+        out .= '"' . scenario[1] . '":"' . result . '",'
+    }
+    FileAppend(out . '"passed":' . (passed ? "true" : "false") . "}", outputPath, "UTF-8")
+    ExitApp(passed ? 0 : 1)
 }
 
 ; --self-test-panel <output file> <answer file> [source file]: streams one stored
