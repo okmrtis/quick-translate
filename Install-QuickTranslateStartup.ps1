@@ -72,13 +72,29 @@ $action = $definition.Actions.Create(0)
 $action.Path = $runtime
 $action.Arguments = '/ErrorStdOut=UTF-8 "' + $script + '"'
 $action.WorkingDirectory = $root
-$registered = $folder.RegisterTaskDefinition('QuickTranslate', $definition, 6, $sid, $null, 3, $null)
+# A task registered earlier with administrator rights cannot be replaced without them. When
+# it already starts this same runtime and script, it is used as it is, so the listener that
+# was stopped for the update starts again instead of staying stopped.
+$keptElevated = $false
+try {
+    $registered = $folder.RegisterTaskDefinition('QuickTranslate', $definition, 6, $sid, $null, 3, $null)
+} catch [System.UnauthorizedAccessException] {
+    $existing = $null
+    try { $existing = $folder.GetTask('QuickTranslate') } catch { }
+    if ($null -eq $existing -or $existing.Definition.Actions.Item(1).Path -ine $runtime -or
+        -not $existing.Definition.Actions.Item(1).Arguments.Contains($script)) { throw }
+    Write-Warning 'The existing QuickTranslate task was registered with administrator rights; it is kept and started as it is.'
+    $registered = $existing
+    $keptElevated = $true
+}
 $instance = $registered.Run($null)
 $deadline = [DateTime]::UtcNow.AddSeconds(8)
 do {
     Start-Sleep -Milliseconds 100
     $listeners = @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" |
-        Where-Object { $_.ExecutablePath -ieq $runtime -and $_.CommandLine -and $_.CommandLine.Contains($script) })
+        Where-Object { ($_.ExecutablePath -ieq $runtime -and $_.CommandLine -and $_.CommandLine.Contains($script)) -or
+            # An elevated listener's path and command line cannot be read without administrator rights.
+            ($keptElevated -and -not $_.CommandLine) })
     $registered = $folder.GetTask('QuickTranslate')
 } while (($listeners.Count -ne 1 -or $registered.State -ne 4) -and [DateTime]::UtcNow -lt $deadline)
 if ($listeners.Count -ne 1 -or $registered.State -ne 4) {

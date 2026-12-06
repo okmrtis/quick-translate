@@ -63,7 +63,7 @@
 | `--self-test-translate <入力> <出力>` | Ctrl+C の後と同じ処理で、翻訳から窓の中身まで（実際の Claude を使う） | 出さない |
 | `--self-test-revise <入力> <出力>` | 上に続けて、最初の文の訳し直し | 出さない |
 | `--self-test-place <出力>` | 右下の配置、タイトルバーを外した Windows の窓であること、常に手前でないこと | 出さない |
-| `--self-test-accounts <出力>` | `[Accounts]` の各サインインを用意できるか、上限で次のアカウントに移ること、回復時刻の読み取り、すべて上限のときの知らせ（Claude には送らない） | 出さない |
+| `--self-test-accounts <出力>` | `[Accounts]` の各サインインを用意できるか、上限やサインイン切れ（「Failed to authenticate」）で次のアカウントに移ること、回復時刻の読み取り、すべて上限のときの知らせ（Claude には送らない） | 出さない |
 | `--self-test-rawkeys <出力>` | フックが2回目（または1回目）の C を取りこぼしたとき raw input の記録で Ctrl+C+C と判定し、Ctrl を離した・遅すぎた・前の組の場合は判定しないこと（キーは送らない） | 出さない |
 | `--self-test-keys <出力>` | Win+↑・Win+↓・F11・Win+→・Ctrl+W を実際に送る | **出す** |
 

@@ -1,13 +1,13 @@
 {
   "tool": "QuickTranslate",
-  "version": "1.10.2",
+  "version": "1.11.0",
   "runtime": "AutoHotkey v2.0.28 portable",
   "runtime_url": "https://github.com/AutoHotkey/AutoHotkey/releases/tag/v2.0.28",
   "archive_sha256": "B63BE7548792B4AD0DFE424D91CC69376694ED2F758245B7A75A0C77D693B478",
   "runtime_sha256": "373181727d1ae858564d4daa678f9fa6cf330d1751f8b284a369c79afdb05e98",
-  "script_sha256": "d890da637667aa02c37a56a72c7cacdf2960c43e671897ba04a5cfa1e45cc20a",
-  "startup_script_sha256": "114a048544eab9b7d4f4a243cb7e975122fd2549e26920650ae41a50337ecbef",
-  "panel_sha256": "cbb246f9afb17c7769892482ed9c5cb7d774493559f6d0f95a6615276dcdd0ec",
+  "script_sha256": "297993af50c69069a0e7c617f2578a1e7ee483b4243278cf41fcb94b894da8f5",
+  "startup_script_sha256": "55e41ee21d3c852fda91c18e4bd51a3ba9d66f1482b5418350abb37a9ffe9e26",
+  "panel_sha256": "f690b1f812b37413136a9d4527467164a38803a98c2c6628e02f823289dfffd0",
   "webview2_loader_sha256": "fb2c805c68d6e170ec405b27ced3c9e37980297b232c002b40bea42715410ecf",
   "webview2_loader_version": "1.0.3485.44",
   "webview2_loader_source": "Microsoft.Web.WebView2 SDK 1.0.3485.44, Microsoft-signed, unchanged (license: WebView2Loader-LICENSE.txt)"

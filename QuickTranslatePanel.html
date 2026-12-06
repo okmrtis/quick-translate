@@ -232,7 +232,7 @@ function parsePair(line) {
 // The listener always ends a request within about two minutes; if nothing has ended
 // this one well after that, the listener stopped answering, so the panel says so.
 const WATCH_MS = 150000;
-function watch() {
+function watch(ms = WATCH_MS) {
   clearTimeout(job.watchTimer);
   const current = job;
   job.watchTimer = setTimeout(() => {
@@ -240,7 +240,7 @@ function watch() {
     job.error = '翻訳の結果が届きませんでした。もう一度 Ctrl+C+C を押してください。';
     job.done = true;
     schedule();
-  }, WATCH_MS);
+  }, ms);
 }
 
 function start(source) {
@@ -277,6 +277,7 @@ function update() {
     reportSize();
     return;
   }
+  if (job.notice && job.text) { job.notice = false; titleEl.textContent = '翻訳中'; }
   const answer = splitAnswer(job.text);
   if (answer.full.trim()) fullEl.innerHTML = renderFull(answer.full, job.done ? job.prevFull : null);
   if (answer.pairs) {
@@ -369,6 +370,17 @@ function receive(d) {
     return;
   }
   if (!job) return;
+  // The listener is waiting for a sign-in to be approved before translating again.
+  if (d.op === 'notice') {
+    if (!job || job.done) return;
+    job.notice = true;
+    titleEl.textContent = String(d.title || '');
+    fullEl.innerHTML = '<p class="message"></p>';
+    fullEl.firstChild.textContent = String(d.message || '');
+    watch(WATCH_MS + 300000);
+    reportSize();
+    return;
+  }
   if (d.op === 'error') { job.error = String(d.message || ''); job.done = true; schedule(); return; }
   if (d.op === 'revising') { reviseStart(); return; }
   if (d.op === 'test-revise') { // self-test: the same request as selecting the first sentence

@@ -88,6 +88,8 @@ Claude のアカウントを複数持っている場合（たとえば個人用�
 
 上限に達したアカウントは、Claude が示す回復時刻まで使いません（再起動しても覚えています）。回復すると、また上の順で使います。すべてのアカウントが上限のときは、いつから使えるかを窓に表示します。各アカウントの利用規約の範囲で使ってください。
 
+サインインが切れたアカウント（「Failed to authenticate」など）も、同じように次のアカウントで訳し直し、サインインし直されるまで（または30分）使いません。使えるアカウントが残っていないときは、ブラウザーに Claude のサインイン画面を自動で開きます。許可すると、そのまま訳し直します。同じ Claude アカウントを2つの枠でサインインさせると、片方のサインインがもう片方を切ることがあるため、枠ごとに別のアカウントを使ってください。
+
 ## プライバシー
 
 - 選んだ文章は、あなたの Claude Code を通して Anthropic に送られ、翻訳されます。ほかの送り先はありません。
@@ -134,7 +136,7 @@ QuickTranslate は個人のプロジェクトで、Anthropic・Microsoft・AutoH
 irm https://raw.githubusercontent.com/okmrtis/quick-translate/main/setup.ps1 | iex
 ```
 
-**Several Claude accounts:** list them in `settings.ini` under `[Accounts]` (`default`, `config:<CLAUDE_CONFIG_DIR folder>` or `token:<setup-token saved with ConvertFrom-SecureString>`). When one reaches its usage limit, the text is translated again on the next one, and the limited account is skipped until the reset time Claude gives.
+**Several Claude accounts:** list them in `settings.ini` under `[Accounts]` (`default`, `config:<CLAUDE_CONFIG_DIR folder>` or `token:<setup-token saved with ConvertFrom-SecureString>`). When one reaches its usage limit, the text is translated again on the next one, and the limited account is skipped until the reset time Claude gives. An account whose sign-in has ended is skipped the same way until it signs in again; with no account left, the Claude sign-in page opens in the browser and the text is translated again once it is approved. Use a different Claude account for each entry.
 
 **Uninstall:** run `uninstall.ps1` in `%LOCALAPPDATA%\Programs\QuickTranslate`.
 

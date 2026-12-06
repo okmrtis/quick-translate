@@ -16,7 +16,7 @@ SetTitleMatchMode(3)
 
 global isSending := false
 global cliStandby := 0, cliRequests := [], cliJob := 0, requestSeq := 0
-global cliAccountList := 0, lastAnswerAccount := ""
+global cliAccountList := 0, lastAnswerAccount := "", signIn := 0
 ; The first Ctrl+C of a possible Ctrl+C+C, and the raw keyboard record (see OnCopy).
 global copyFirstAt := 0, copyFirstWindow := 0, copyFirstSeq := 0, copyFirstRaw := 0, rawKeys := []
 global translationHwnd := 0, selfTestHidden := false
@@ -467,6 +467,13 @@ SelfTestAccounts(outputPath) {
         out .= ((A_Index > 1) ? "," : "") . '{"name":"' . JsonEscape(account["name"]) . '","kind":"' . account["kind"]
             . '","ready":' . (IsObject(CliAccountEnvironment(account)) ? "true" : "false") . '}'
     first := CliAccount()["name"]
+    MarkAccountSignedOut(accounts[1])
+    afterSignedOut := CliAccount()["name"]
+    accounts[1]["limitedUntil"] := "", accounts[1]["signedOutStamp"] := ""
+    authPath := A_Temp . "\quicktranslate-auth-" . A_TickCount . ".jsonl"
+    FileAppend('{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}`n', authPath, "UTF-8")
+    authError := ParseCliResult(authPath)["error"]
+    try FileDelete(authPath)
     fromText := LimitResetFromText("You've hit your weekly limit · resets 6pm (Asia/Tokyo)")
     MarkAccountLimited(accounts[1], DateAdd(A_Now, 2, "Hours"))
     afterLimit := CliAccount()["name"]
@@ -476,7 +483,8 @@ SelfTestAccounts(outputPath) {
             MarkAccountLimited(account, DateAdd(A_Now, A_Index + 2, "Hours"))
         tried.Push(account["name"])
     }
-    out .= '],"first":"' . JsonEscape(first) . '","afterLimit":"' . JsonEscape(afterLimit)
+    out .= '],"first":"' . JsonEscape(first) . '","afterSignedOut":"' . JsonEscape(afterSignedOut)
+        . '","authError":"' . authError . '","afterLimit":"' . JsonEscape(afterLimit)
         . '","allLimited":"' . JsonEscape(CliAccount()["name"]) . '","afterAllTried":"' . (CliAccount(tried) ? "an account" : "none")
         . '","resetFromText":"' . FormatTime(fromText, "H:mm") . '","resetFromEpoch":"' . EpochToLocal(1796374800)
         . '","message":"' . JsonEscape(LimitMessage()) . '"}'
@@ -796,12 +804,120 @@ CliAccount(tried := "") {
     for account in CliAccounts() {
         if (IsObject(tried) && HasValueIn(tried, account["name"]))
             continue
-        if (account["limitedUntil"] = "" || account["limitedUntil"] <= A_Now)
+        if (account["limitedUntil"] = "" || account["limitedUntil"] <= A_Now || SignedInAgain(account))
             return account
         if (!earliest || account["limitedUntil"] < earliest["limitedUntil"])
             earliest := account
     }
     return IsObject(tried) ? 0 : earliest
+}
+
+; An account whose sign-in has ended is left out until its sign-in file changes (someone
+; signed in again) or for 30 minutes, without being kept across restarts.
+MarkAccountSignedOut(account) {
+    account["limitedUntil"] := DateAdd(A_Now, 30, "Minutes")
+    account["signedOutStamp"] := CredentialStamp(account)
+    WriteStatus("cli-signed-out-" . account["name"])
+}
+
+SignedInAgain(account) {
+    if !(account.Has("signedOutStamp") && account["signedOutStamp"] != "")
+        return false
+    if (CredentialStamp(account) = account["signedOutStamp"])
+        return false
+    account["limitedUntil"] := "", account["signedOutStamp"] := ""
+    return true
+}
+
+; When the file holding the account's sign-in was last written, and its size.
+CredentialStamp(account) {
+    path := (account["kind"] = "token") ? account["value"]
+        : ((account["kind"] = "config") ? account["value"] : EnvGet("USERPROFILE") . "\.claude") . "\.credentials.json"
+    stamp := ""
+    try stamp := FileGetTime(path, "M") . "-" . FileGetSize(path)
+    return stamp
+}
+
+; With no signed-in account left, Claude Code's own sign-in ("claude auth login") opens in
+; the browser for the account whose sign-in ended, and once it is approved the same text
+; is translated again. One sign-in runs at a time and is given up after 5 minutes.
+StartSignIn(account, proc) {
+    global signIn
+    if (account["kind"] = "token" || (proc.Has("signedIn") && proc["signedIn"]))
+        return false
+    if !signIn {
+        exe := CliExecutable()
+        if !FileExist(exe)
+            return false
+        names := ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        saved := Map()
+        for name in names
+            saved[name] := EnvGet(name)
+        if (account["kind"] = "config") {
+            for name in names
+                EnvSet(name)
+            EnvSet("CLAUDE_CONFIG_DIR", account["value"])
+        }
+        pid := 0
+        try Run('"' . exe . '" auth login', CliWorkDir(), "Hide", &pid)
+        for name, value in saved
+            (value = "") ? EnvSet(name) : EnvSet(name, value)
+        if !pid
+            return false
+        signIn := Map("pid", pid, "account", account, "procs", [], "deadline", A_TickCount + 300000)
+        WriteStatus("cli-signin-started-" . account["name"])
+        SetTimer(PollSignIn, 1000)
+    }
+    signIn["procs"].Push(proc)
+    message := "Claude のサインインが切れていました。ブラウザーにサインインの画面を開いたので、サインインして許可してください。許可すると、自動で訳し直します。"
+    if (proc["panel"] && PanelShowing(proc))
+        PanelPost('{"op":"notice","title":"サインイン待ち","message":"' . JsonEscape(message) . '"}')
+    else {
+        ToolTip()
+        ShowNotice(message)
+    }
+    return true
+}
+
+PanelShowing(proc) {
+    global panel
+    return panel["state"] = "ready" && panel["visible"] && panel["request"] = proc["id"]
+}
+
+PollSignIn() {
+    global signIn, cliRequests
+    if !signIn {
+        SetTimer(PollSignIn, 0)
+        return
+    }
+    running := ProcessExist(signIn["pid"])
+    if (running && A_TickCount < signIn["deadline"])
+        return
+    SetTimer(PollSignIn, 0)
+    if running
+        try ProcessClose(signIn["pid"])
+    account := signIn["account"], procs := signIn["procs"]
+    signIn := 0
+    WriteStatus("cli-signin-ended-" . account["name"] . (running ? "-timeout" : ""))
+    if running {
+        for proc in procs
+            ReportFailure(proc, "サインインが5分以内に終わらなかったため、止めました。サインインしてから、もう一度 Ctrl+C+C を押してください。")
+        return
+    }
+    ; Tried once more even if the sign-in did not work: Claude's answer then says why.
+    account["limitedUntil"] := "", account["signedOutStamp"] := ""
+    for proc in procs {
+        proc["tried"] := [], proc["signedIn"] := true
+        next := SendAgain(proc, account)
+        if !next {
+            ReportFailure(proc, "サインインのあと、翻訳を始め直せませんでした。もう一度 Ctrl+C+C を押してください。")
+            continue
+        }
+        next["retried"] := false, next["deadline"] := A_TickCount + 120000
+        WriteStatus("cli-sent-after-signin")
+        cliRequests.Push(next)
+        SetTimer(PollCli, 150)
+    }
 }
 
 MarkAccountLimited(account, endsAt) {
@@ -1042,6 +1158,10 @@ ParseCliResult(path) {
         if (refused || RegExMatch(value, "i)hit your (?:\w+ )?limit|usage limit"))
             return Map("ok", false, "error", "limit", "message", value
                 , "until", refused ? EpochToLocal(Integer(r[1])) : LimitResetFromText(value))
+        ; A sign-in that has ended, for example "Failed to authenticate: OAuth session
+        ; expired and could not be refreshed" or "Not logged in · Please run /login".
+        if RegExMatch(value, "i)failed to authenticate|not logged in|please run /login|invalid api key|oauth\b[^\n]*?(?:expired|revoked)|authentication_error|invalid bearer token")
+            return Map("ok", false, "error", "auth", "message", value)
         return Map("ok", false, "error", "cli-error", "message", value)
     }
     if (value = "")
@@ -1208,6 +1328,18 @@ PollCli() {
             }
             WriteStatus("cli-failed-limit")
             ReportFailure(proc, LimitMessage())
+        } else if (!result["ok"] && result["error"] = "auth") {
+            ; This account's sign-in has ended: the same text goes to the next account, and
+            ; with none left the sign-in opens so it can be approved.
+            MarkAccountSignedOut(proc["account"])
+            next := RouteCli(proc)
+            if next {
+                waiting.Push(next)
+                continue
+            }
+            WriteStatus("cli-failed-auth")
+            if !StartSignIn(proc["account"], proc)
+                ReportFailure(proc, "Claude のサインインが切れています。PowerShell で claude auth login を実行してサインインしてください。（" . result["message"] . "）")
         } else if result["ok"] {
             WriteStatus("cli-translated")
             lastAnswerAccount := proc["account"]["name"]
@@ -1286,6 +1418,7 @@ SendAgain(proc, account) {
     }
     for key in ["id", "panel", "prompt", "tried"]
         next[key] := proc[key]
+    next["signedIn"] := proc.Has("signedIn") && proc["signedIn"]
     if !HasValueIn(next["tried"], next["account"]["name"])
         next["tried"].Push(next["account"]["name"])
     next["offset"] := 0, next["sentAt"] := A_TickCount, next["gotText"] := false
